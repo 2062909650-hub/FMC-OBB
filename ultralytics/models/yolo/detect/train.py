@@ -228,11 +228,12 @@ class DetectionTrainer(BaseTrainer):
             return keys
 
     def progress_string(self):
-        """Return a formatted string of training progress with epoch, GPU memory, loss, instances and size."""
-        return ("\n" + "%11s" * (4 + len(self.loss_names))) % (
+        """Return a formatted string of training progress with terminal-visible loss names."""
+        names = self._terminal_loss_names()
+        return ("\n" + "%12s" * (4 + len(names))) % (
             "Epoch",
             "GPU_mem",
-            *self.loss_names,
+            *names,
             "Instances",
             "Size",
         )

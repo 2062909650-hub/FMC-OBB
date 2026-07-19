@@ -45,6 +45,11 @@ class RTDETRTrainer(DetectionTrainer):
             batch["_obb_loss_total_epochs"] = int(self.epochs)
         return batch
 
+    def _terminal_loss_names(self) -> tuple[str, ...]:
+        """Show only six optimized OBB losses while retaining all CSV diagnostics."""
+        names = tuple(self.loss_names)
+        return names[:6] if self.args.task == "obb" else names
+
     def get_validator(self):
         if self.args.task == "obb":
             self.loss_names = (

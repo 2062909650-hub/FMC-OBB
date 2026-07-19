@@ -396,6 +396,22 @@ class BaseTrainer:
         self.scheduler.last_epoch = self.start_epoch - 1  # do not move
         self.run_callbacks("on_pretrain_routine_end")
 
+    def _terminal_loss_names(self) -> tuple[str, ...]:
+        """Return the loss columns displayed in the terminal."""
+        return tuple(self.loss_names)
+
+    def _terminal_loss_items(self, loss_items: torch.Tensor) -> torch.Tensor:
+        """Project complete loss diagnostics to the values shown in the terminal."""
+        names = self._terminal_loss_names()
+        values = torch.as_tensor(loss_items).reshape(-1)
+        if values.numel() < len(names):
+            raise RuntimeError(f"terminal progress requires {len(names)} loss values, got {values.numel()}")
+        return values[: len(names)]
+
+    def _build_train_progress_bar(self, loader, total: int):
+        """Build the normal visible YOLO training progress iterator."""
+        return TQDM(enumerate(loader), total=total)
+
     def _do_train(self):
         """Perform the full training loop including setup, epoch iteration, validation, and final evaluation."""
         if self.world_size > 1:
@@ -440,7 +456,7 @@ class BaseTrainer:
 
             if RANK in {-1, 0}:
                 LOGGER.info(self.progress_string())
-                pbar = TQDM(enumerate(self.train_loader), total=nb)
+                pbar = self._build_train_progress_bar(self.train_loader, nb)
             self.tloss = None
             for i, batch in pbar:
                 self.run_callbacks("on_train_batch_start")
@@ -522,13 +538,13 @@ class BaseTrainer:
 
                 # Log
                 if RANK in {-1, 0}:
-                    loss_length = self.tloss.shape[0] if len(self.tloss.shape) else 1
+                    terminal_losses = self._terminal_loss_items(self.tloss)
                     pbar.set_description(
-                        ("%11s" * 2 + "%11.4g" * (2 + loss_length))
+                        ("%12s" * 2 + "%12.4g" * (2 + terminal_losses.numel()))
                         % (
                             f"{epoch + 1}/{self.epochs}",
                             f"{self._get_memory():.3g}G",  # (GB) GPU memory util
-                            *(self.tloss if loss_length > 1 else torch.unsqueeze(self.tloss, 0)),  # losses
+                            *terminal_losses,
                             batch.get("cls", batch["img"]).shape[0],  # no. of instances
                             batch["img"].shape[-1],  # imgsz, i.e 640
                         )
