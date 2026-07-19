@@ -818,12 +818,51 @@ class RTDETRDetectionLoss(DETRLoss):
             device=device,
         )
         return total_loss
+HQPS_DEFAULTS = {
+    "enabled": False,
+    "quality_enabled": True,
+    "progressive_weights": True,
+    "start": 0.30,
+    "end": 0.70,
+    "quality_riou_max": 0.70,
+    "gwd_final": 1.25,
+    "riou_final": 1.50,
+    "corner_final": 0.50,
+}
 
 
+def hqps_smoothstep(progress: float, start: float, end: float) -> float:
+    """Return a clamped cubic Smoothstep schedule over the normalized interval [start, end]."""
+    progress, start, end = float(progress), float(start), float(end)
+    if not all(math.isfinite(value) for value in (progress, start, end)):
+        raise ValueError("HQPS progress, start and end must be finite")
+    if not 0.0 <= start < end <= 1.0:
+        raise ValueError(f"HQPS requires 0 <= start < end <= 1, got start={start}, end={end}")
+    if progress <= start:
+        return 0.0
+    if progress >= end:
+        return 1.0
+    u = (progress - start) / (end - start)
+    return float(3.0 * u * u - 2.0 * u * u * u)
 
 
 class RTDETROBBLoss(nn.Module):
     """FMC-Wave RT-DETR OBB loss with L1, pi-periodic angle, GWD, DN, auxiliary and frequency-mask terms."""
+
+    log_metric_keys = (
+        "metric_gwd_raw",
+        "metric_riou_raw",
+        "metric_corner_raw",
+        "metric_angle_raw",
+        "metric_angle_weight",
+        "metric_hqps_progress",
+        "metric_hqps_schedule",
+        "metric_hqps_quality_mix",
+        "metric_hqps_gwd_weight",
+        "metric_hqps_riou_weight",
+        "metric_hqps_corner_weight",
+        "metric_hqps_probiou_fallbacks",
+    )
 
     def __init__(
         self,
@@ -839,6 +878,7 @@ class RTDETROBBLoss(nn.Module):
         angle_min_weight: float = 0.25,
         weighted_match_angle: bool = False,
         oriented_mask: bool = False,
+        hqps: dict[str, Any] | None = None,
     ):
         super().__init__()
         if loss_gain is None:
@@ -852,6 +892,36 @@ class RTDETROBBLoss(nn.Module):
             }
         self.nc = int(nc)
         self.loss_gain = {k: float(v) for k, v in loss_gain.items()}
+        for name, value in self.loss_gain.items():
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"loss gain {name!r} must be finite and non-negative, got {value}")
+
+        if hqps is not None and not isinstance(hqps, dict):
+            raise TypeError(f"hqps must be a mapping, got {type(hqps).__name__}")
+        config = {**HQPS_DEFAULTS, **(hqps or {})}
+        start, end = float(config["start"]), float(config["end"])
+        hqps_smoothstep(0.0, start, end)
+        mix = float(config["quality_riou_max"])
+        if not math.isfinite(mix) or not 0.0 <= mix <= 1.0:
+            raise ValueError(f"quality_riou_max must be within [0, 1], got {mix}")
+        for name in ("gwd_final", "riou_final", "corner_final"):
+            value = float(config[name])
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be a finite non-negative value, got {value}")
+            config[name] = value
+        config.update(
+            enabled=bool(config["enabled"]),
+            quality_enabled=bool(config["quality_enabled"]),
+            progressive_weights=bool(config["progressive_weights"]),
+            start=start,
+            end=end,
+            quality_riou_max=mix,
+        )
+        self.hqps = config
+        self._hqps_epoch = 0
+        self._hqps_total_epochs = 1
+        self.probiou_fallback_count = 0
+        self._probiou_fallback_tensor: torch.Tensor | None = None
         self.aux_loss = bool(aux_loss)
         self.gwd_tau = float(gwd_tau)
         self.lambda_mask = float(lambda_mask)
@@ -871,6 +941,85 @@ class RTDETROBBLoss(nn.Module):
         self.scale_weights = {0: 1.0, 1: 0.6, 2: 0.4}
         self.last_box_metrics: dict[str, torch.Tensor] = {}
         self.last_mask_metrics: dict[str, torch.Tensor] = {}
+
+    def set_train_progress(self, epoch: int, total_epochs: int) -> None:
+        """Set zero-based epoch progress used by the HQPS curriculum."""
+        epoch, total_epochs = int(epoch), int(total_epochs)
+        if epoch < 0 or total_epochs < 1:
+            raise ValueError(f"invalid HQPS progress: epoch={epoch}, total_epochs={total_epochs}")
+        self._hqps_epoch = epoch
+        self._hqps_total_epochs = total_epochs
+
+    def get_hqps_state(self) -> dict[str, float | bool]:
+        """Return the current effective HQPS schedule and geometry gains."""
+        denominator = max(self._hqps_total_epochs - 1, 1)
+        progress = min(max(self._hqps_epoch / denominator, 0.0), 1.0)
+        schedule = hqps_smoothstep(progress, self.hqps["start"], self.hqps["end"])
+        enabled = bool(self.hqps["enabled"])
+        quality_mix = (
+            self.hqps["quality_riou_max"] * schedule if enabled and self.hqps["quality_enabled"] else 0.0
+        )
+        if enabled and self.hqps["progressive_weights"]:
+            gwd_start = self.loss_gain.get("gwd", 2.0)
+            riou_start = self.loss_gain.get("riou", 0.0)
+            corner_start = self.loss_gain.get("corner", 0.0)
+            gwd = gwd_start + schedule * (self.hqps["gwd_final"] - gwd_start)
+            riou = riou_start + schedule * (self.hqps["riou_final"] - riou_start)
+            corner = corner_start + schedule * (self.hqps["corner_final"] - corner_start)
+        else:
+            gwd = self.loss_gain.get("gwd", 2.0)
+            riou = self.loss_gain.get("riou", 0.0)
+            corner = self.loss_gain.get("corner", 0.0)
+        return {
+            "enabled": enabled,
+            "progress": progress,
+            "schedule": schedule if enabled else 0.0,
+            "quality_riou_mix": quality_mix,
+            "gwd_weight": float(gwd),
+            "riou_weight": float(riou),
+            "corner_weight": float(corner),
+        }
+
+    def _blend_hqps_quality(self, gwd_loss: torch.Tensor, riou_loss: torch.Tensor) -> torch.Tensor:
+        """Blend detached GWD and ProbIoU localization quality for classification supervision."""
+        gwd_quality = (1.0 - gwd_loss.detach()).clamp(0.0, 1.0)
+        if not self.hqps["enabled"] or not self.hqps["quality_enabled"]:
+            return gwd_quality
+        riou_quality = 1.0 - riou_loss.detach()
+        finite = torch.isfinite(riou_quality)
+        fallback_count = (~finite).sum()
+        if self._probiou_fallback_tensor is None:
+            self.probiou_fallback_count += int(fallback_count.item())
+        else:
+            self._probiou_fallback_tensor.add_(fallback_count.to(self._probiou_fallback_tensor))
+        riou_quality = torch.where(finite, riou_quality, gwd_quality).clamp(0.0, 1.0)
+        mix = float(self.get_hqps_state()["quality_riou_mix"])
+        return ((1.0 - mix) * gwd_quality + mix * riou_quality).clamp(0.0, 1.0).detach()
+
+    def _update_hqps_metrics(self, reference: torch.Tensor) -> None:
+        """Publish detached HQPS state for CSV/TensorBoard logging without affecting optimization."""
+        state = self.get_hqps_state()
+        values = {
+            "metric_hqps_progress": state["progress"],
+            "metric_hqps_schedule": state["schedule"],
+            "metric_hqps_quality_mix": state["quality_riou_mix"],
+            "metric_hqps_gwd_weight": state["gwd_weight"],
+            "metric_hqps_riou_weight": state["riou_weight"],
+            "metric_hqps_corner_weight": state["corner_weight"],
+            "metric_hqps_probiou_fallbacks": float(self.probiou_fallback_count),
+        }
+        self.last_box_metrics.update(
+            {name: reference.new_tensor(value).detach() for name, value in values.items()}
+        )
+
+    @staticmethod
+    def _assert_finite_loss_dict(losses: dict[str, torch.Tensor]) -> None:
+        """Fail fast on non-finite branch losses using one synchronization per complete forward pass."""
+        names = tuple(losses)
+        finite = torch.stack([torch.isfinite(losses[name].detach()).all() for name in names])
+        if not bool(finite.all()):
+            bad = [name for name, valid in zip(names, finite.cpu().tolist()) if not valid]
+            raise FloatingPointError(f"non-finite RT-DETR-OBB losses: {', '.join(bad)}")
 
     @staticmethod
     def _zero_from(*tensors: torch.Tensor) -> torch.Tensor:
@@ -996,19 +1145,19 @@ class RTDETROBBLoss(nn.Module):
         loss_riou = loss_riou_element.mean()
         loss_corner_element = aligned_cyclic_corner_loss(pred_rboxes, tgt_rboxes)
         loss_corner = (loss_corner_element * angle_weight).sum() / angle_weight.sum().clamp_min(1e-6)
-        # quality[idx] = (1.0 - loss_gwd_element.detach()).clamp(0.0, 1.0)
-        quality_value = (1.0 - loss_gwd_element.detach()).clamp(0.0, 1.0)
+        quality_value = self._blend_hqps_quality(loss_gwd_element, loss_riou_element)
         quality[idx] = quality_value.to(device=quality.device, dtype=quality.dtype)
 
+        hqps_state = self.get_hqps_state()
         losses = {
             f"loss_class{postfix}": self._classification_loss(
                 pred_scores, class_targets, quality, num_matches, postfix
             ),
             f"loss_bbox{postfix}": self.loss_gain.get("bbox", 5.0) * loss_bbox,
             f"loss_angle{postfix}": self.loss_gain.get("angle", 1.0) * loss_angle,
-            f"loss_gwd{postfix}": self.loss_gain.get("gwd", 2.0) * loss_gwd,
-            f"loss_riou{postfix}": self.loss_gain.get("riou", 0.0) * loss_riou,
-            f"loss_corner{postfix}": self.loss_gain.get("corner", 0.0) * loss_corner,
+            f"loss_gwd{postfix}": hqps_state["gwd_weight"] * loss_gwd,
+            f"loss_riou{postfix}": hqps_state["riou_weight"] * loss_riou,
+            f"loss_corner{postfix}": hqps_state["corner_weight"] * loss_corner,
         }
         if update_metrics:
             self.last_box_metrics = {
@@ -1163,6 +1312,8 @@ class RTDETROBBLoss(nn.Module):
         freq_masks: dict | None = None,
     ) -> dict[str, torch.Tensor]:
         pred_bboxes, pred_scores, pred_angles = preds
+        self.probiou_fallback_count = 0
+        self._probiou_fallback_tensor = torch.zeros((), device=pred_bboxes.device, dtype=torch.long)
         total = self._stack_loss(
             pred_bboxes,
             pred_scores,
@@ -1192,4 +1343,8 @@ class RTDETROBBLoss(nn.Module):
                     total[f"loss_{key}_aux_dn"] = zero
 
         total["loss_fsa_mask"] = self._loss_frequency_masks(freq_masks, batch, pred_bboxes.device)
+        self._assert_finite_loss_dict(total)
+        self.probiou_fallback_count = int(self._probiou_fallback_tensor.item())
+        self._probiou_fallback_tensor = None
+        self._update_hqps_metrics(pred_bboxes.sum() * 0.0)
         return total

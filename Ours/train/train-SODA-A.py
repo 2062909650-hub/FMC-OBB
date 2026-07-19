@@ -29,7 +29,7 @@ from ultralytics import RTDETR
 
 MODEL = (
     PROJECT_ROOT
-    / "Ours/model/FMC-new-3-l-obb-new.yaml"
+    / "Ours/model/FMC-new-3-l-obb-hqps.yaml"
 )
 
 DATA = (
@@ -43,16 +43,16 @@ model.train(
     task="obb",
     data=str(DATA),
 
-    epochs=400,
+    epochs=200,
     imgsz=800,
 
     # 先尝试40，稳定后再试48
-    batch=60,
+    batch=40,
 
-    device="0,1,2,3,4,5",
+    device="0,1,2,3",
 
     # 注意：DDP中可能是每个进程各自创建workers
-    workers=48,
+    workers=16,
 
     optimizer="AdamW",
     lr0=5e-5,
@@ -85,7 +85,7 @@ model.train(
 
     max_det=1000,
 
-    patience=80,
+    patience=30,
     val=True,
 
     save=True,
@@ -93,5 +93,5 @@ model.train(
     plots=True,
 
     project=str(PROJECT_ROOT / "Ours/result"),
-    name="SODA-A-Official_FMC-L_800-new",
+    name="SODA-A-Official_FMC-L_800-new-HQPS",
 )

@@ -17,6 +17,7 @@ from PIL import Image
 from torch.utils.data import Dataset, dataloader, distributed
 
 from ultralytics.cfg import IterableSimpleNamespace
+from ultralytics.data.balanced_sampler import PositivePreservedNegativeBatchSampler
 from ultralytics.data.dataset import (
     GroundingDataset,
     PolygonSemanticDataset,
@@ -35,7 +36,7 @@ from ultralytics.data.loaders import (
     autocast_list,
 )
 from ultralytics.data.utils import IMG_FORMATS, VID_FORMATS
-from ultralytics.utils import RANK, colorstr
+from ultralytics.utils import LOGGER, RANK, colorstr
 from ultralytics.utils.checks import check_file
 from ultralytics.utils.torch_utils import TORCH_2_0
 
@@ -311,6 +312,48 @@ def build_grounding(
     )
 
 
+def _sodaa_balanced_sampler_enabled(shuffle: bool) -> bool:
+    """Return whether the train-only SODA-A balanced sampler is explicitly enabled."""
+    return shuffle and os.getenv("SODAA_BALANCED_EMPTY_SAMPLER", "0") == "1"
+
+
+def _read_int_env(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        return int(value)
+    except ValueError as error:
+        raise ValueError(f"{name} must be an integer, got {value!r}.") from error
+
+
+def _read_float_env(name: str, default: float) -> float:
+    value = os.getenv(name, str(default))
+    try:
+        return float(value)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a float, got {value!r}.") from error
+
+
+def _build_sodaa_batch_sampler(
+    dataset, local_batch_size: int, rank: int
+) -> PositivePreservedNegativeBatchSampler:
+    """Build the strict single-process or DDP SODA-A batch sampler."""
+    if rank == -1:
+        num_replicas, sampler_rank = 1, 0
+    else:
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError("SODA-A DDP sampler requires an initialized torch.distributed process group.")
+        num_replicas, sampler_rank = dist.get_world_size(), dist.get_rank()
+    return PositivePreservedNegativeBatchSampler(
+        dataset=dataset,
+        local_batch_size=local_batch_size,
+        negative_per_epoch=_read_int_env("SODAA_NEGATIVE_PER_EPOCH", 6907),
+        negative_ratio=_read_float_env("SODAA_NEGATIVE_RATIO", 0.25),
+        seed=_read_int_env("SODAA_SAMPLER_SEED", 42),
+        num_replicas=num_replicas,
+        rank=sampler_rank,
+    )
+
+
 def build_dataloader(
     dataset,
     batch: int,
@@ -341,6 +384,26 @@ def build_dataloader(
     """
     dataset_len = len(dataset)
     batch = min(batch, dataset_len)
+    use_sodaa_sampler = _sodaa_balanced_sampler_enabled(shuffle)
+    sodaa_batch_sampler = _build_sodaa_batch_sampler(dataset, batch, rank) if use_sodaa_sampler else None
+    if sodaa_batch_sampler is not None:
+        batches = len(sodaa_batch_sampler)
+        nd = torch.cuda.device_count()
+        nw = min(os.cpu_count() // max(nd, 1), workers, 0 if batches <= 1 else batches)
+        generator = torch.Generator()
+        generator.manual_seed(6148914691236517205 + RANK)
+        if RANK in {-1, 0}:
+            LOGGER.info(sodaa_batch_sampler.summary())
+        return InfiniteDataLoader(
+            dataset=dataset,
+            batch_sampler=sodaa_batch_sampler,
+            num_workers=nw,
+            prefetch_factor=4 if nw > 0 else None,
+            pin_memory=nd > 0 and pin_memory,
+            collate_fn=getattr(dataset, "collate_fn", None),
+            worker_init_fn=seed_worker,
+            generator=generator,
+        )
     sampler = (
         None
         if rank == -1

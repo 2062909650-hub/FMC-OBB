@@ -66,6 +66,19 @@ from ultralytics.utils.torch_utils import (
 )
 
 
+def _set_train_loader_epoch(loader, epoch: int, rank: int):
+    """Update the active sampler epoch without changing standard single-process behavior."""
+    repeat_sampler = getattr(loader, "batch_sampler", None)
+    batch_sampler = getattr(repeat_sampler, "sampler", None)
+    if getattr(batch_sampler, "is_sodaa_balanced_empty_sampler", False):
+        batch_sampler.set_epoch(epoch)
+        loader.reset()
+        return batch_sampler
+    if rank != -1:
+        loader.sampler.set_epoch(epoch)
+    return None
+
+
 class BaseTrainer:
     """A base class for creating trainers.
 
@@ -416,8 +429,9 @@ class BaseTrainer:
                 self.scheduler.step()
 
             self._model_train()
-            if RANK != -1:
-                self.train_loader.sampler.set_epoch(epoch)
+            active_sodaa_sampler = _set_train_loader_epoch(self.train_loader, epoch, RANK)
+            if active_sodaa_sampler is not None and RANK in {-1, 0}:
+                LOGGER.info(active_sodaa_sampler.summary())
             pbar = enumerate(self.train_loader)
             # Update dataloader attributes (optional)
             if epoch == (self.epochs - self.args.close_mosaic):

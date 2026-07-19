@@ -37,9 +37,22 @@ class RTDETRTrainer(DetectionTrainer):
             task=self.args.task,
         )
 
+    def preprocess_batch(self, batch):
+        """Preprocess a batch and attach deterministic OBB curriculum progress on every DDP rank."""
+        batch = super().preprocess_batch(batch)
+        if self.args.task == "obb":
+            batch["_obb_loss_epoch"] = int(self.epoch)
+            batch["_obb_loss_total_epochs"] = int(self.epochs)
+        return batch
+
     def get_validator(self):
         if self.args.task == "obb":
-            self.loss_names = "gwd_loss", "cls_loss", "l1_loss", "angle_loss", "riou_loss", "corner_loss"
+            self.loss_names = (
+                "gwd_loss", "cls_loss", "l1_loss", "angle_loss", "riou_loss", "corner_loss",
+                "gwd_raw", "riou_raw", "corner_raw", "angle_raw", "angle_weight",
+                "hqps_progress", "hqps_schedule", "hqps_quality_mix",
+                "hqps_gwd_weight", "hqps_riou_weight", "hqps_corner_weight", "hqps_probiou_fallbacks",
+            )
             return RTDETROBBValidator(self.test_loader, save_dir=self.save_dir, args=copy(self.args))
         self.loss_names = "giou_loss", "cls_loss", "l1_loss"
         return RTDETRValidator(self.test_loader, save_dir=self.save_dir, args=copy(self.args))

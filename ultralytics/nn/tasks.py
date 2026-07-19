@@ -770,6 +770,8 @@ class RTDETRDetectionModel(DetectionModel):
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
         self.freq_masks: dict[int, torch.Tensor] = {}
         self.last_aux_losses: dict[str, torch.Tensor] = {}
+        self._obb_loss_epoch = 0
+        self._obb_loss_total_epochs = 1
 
     def _is_obb_model(self) -> bool:
         return bool(getattr(self.model[-1], "is_obb", False)) or self.model[-1].__class__.__name__.endswith("OBB")
@@ -779,6 +781,14 @@ class RTDETRDetectionModel(DetectionModel):
 
     def _apply(self, fn):
         return super()._apply(fn)
+
+    def set_obb_loss_progress(self, epoch: int, total_epochs: int) -> None:
+        """Synchronize zero-based OBB loss curriculum progress with the active criterion."""
+        self._obb_loss_epoch = int(epoch)
+        self._obb_loss_total_epochs = int(total_epochs)
+        criterion = getattr(self, "criterion", None)
+        if criterion is not None and hasattr(criterion, "set_train_progress"):
+            criterion.set_train_progress(self._obb_loss_epoch, self._obb_loss_total_epochs)
 
     def init_criterion(self):
         nc = self.model[-1].nc
@@ -796,7 +806,10 @@ class RTDETRDetectionModel(DetectionModel):
                 "riou": float(cfg.get("riou", 0.0)),
                 "corner": float(cfg.get("corner", 0.0)),
             }
-            return RTDETROBBLoss(
+            hqps = cfg.get("hqps", {}) or {}
+            if not isinstance(hqps, dict):
+                raise TypeError(f"yaml['obb_loss']['hqps'] must be a mapping, got {type(hqps)}")
+            criterion = RTDETROBBLoss(
                 nc=nc,
                 loss_gain=loss_gain,
                 aux_loss=bool(cfg.get("aux_loss", True)),
@@ -807,7 +820,13 @@ class RTDETRDetectionModel(DetectionModel):
                 angle_min_weight=float(cfg.get("angle_min_weight", 0.25)),
                 weighted_match_angle=bool(cfg.get("weighted_match_angle", False)),
                 oriented_mask=bool(cfg.get("oriented_mask", False)),
+                hqps=hqps,
             )
+            criterion.set_train_progress(
+                getattr(self, "_obb_loss_epoch", 0),
+                getattr(self, "_obb_loss_total_epochs", 1),
+            )
+            return criterion
 
         from ultralytics.models.utils.loss import RTDETRDetectionLoss
 
@@ -826,6 +845,8 @@ class RTDETRDetectionModel(DetectionModel):
         return x_out
 
     def loss(self, batch, preds=None):
+        if self._is_obb_model() and "_obb_loss_epoch" in batch and "_obb_loss_total_epochs" in batch:
+            self.set_obb_loss_progress(batch["_obb_loss_epoch"], batch["_obb_loss_total_epochs"])
         if not hasattr(self, "criterion"):
             self.criterion = self.init_criterion()
 
@@ -935,10 +956,6 @@ class RTDETRDetectionModel(DetectionModel):
                 )
                 loss_item_keys = ("loss_giou", "loss_class", "loss_bbox")
 
-            loss_sum = sum(loss_dict.values())
-            loss_items = torch.stack(
-                [loss_dict.get(key, torch.zeros((), device=device)).detach() for key in loss_item_keys]
-            )
             self.last_aux_losses = {
                 "loss_fsa_mask": loss_dict.get("loss_fsa_mask", torch.zeros((), device=device)).detach()
             }
@@ -946,6 +963,12 @@ class RTDETRDetectionModel(DetectionModel):
                 self.last_aux_losses.update(
                     {key: value.detach() for key, value in getattr(self.criterion, attr, {}).items()}
                 )
+            diagnostic_keys = tuple(getattr(self.criterion, "log_metric_keys", ())) if is_obb else ()
+            loss_sum = sum(loss_dict.values())
+            loss_items = torch.stack(
+                [loss_dict.get(key, torch.zeros((), device=device)).detach() for key in loss_item_keys]
+                + [self.last_aux_losses.get(key, torch.zeros((), device=device)) for key in diagnostic_keys]
+            )
             return loss_sum, loss_items
         finally:
             self.freq_masks = {}

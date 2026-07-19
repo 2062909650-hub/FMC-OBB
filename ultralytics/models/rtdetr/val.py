@@ -12,8 +12,10 @@ from ultralytics.data.augment import Compose, Format, LetterBox, v8_transforms
 from ultralytics.models.yolo.detect import DetectionValidator
 from ultralytics.models.yolo.obb.val import OBBValidator
 from ultralytics.utils import colorstr, ops
+from ultralytics.utils.metrics import OBBMetrics
+from ultralytics.utils.torch_utils import unwrap_model
 
-__all__ = ("RTDETRDataset", "RTDETRValidator", "RTDETROBBValidator")
+__all__ = ("RTDETRDataset", "RTDETRValidator", "RTDETROBBMetrics", "RTDETROBBValidator")
 
 
 class RTDETRDataset(YOLODataset):
@@ -205,8 +207,42 @@ class RTDETRValidator(DetectionValidator):
                 }
             )
 
+class RTDETROBBMetrics(OBBMetrics):
+    """OBB metrics extended with AP75 while preserving the inherited fitness calculation."""
+
+    @property
+    def keys(self) -> list[str]:
+        return [
+            "metrics/precision(B)",
+            "metrics/recall(B)",
+            "metrics/mAP50(B)",
+            "metrics/mAP75(B)",
+            "metrics/mAP50-95(B)",
+        ]
+
+    def mean_results(self) -> list[float]:
+        return [self.box.mp, self.box.mr, self.box.map50, self.box.map75, self.box.map]
+
+    def class_result(self, i: int) -> tuple[float, float, float, float, float]:
+        """Return per-class precision, recall, AP50, AP75, and AP50-95 in the same order as ``keys``."""
+        return self.box.p[i], self.box.r[i], self.box.ap50[i], self.box.all_ap[i, 5], self.box.ap[i]
+
+
 class RTDETROBBValidator(OBBValidator):
     """OBB validator for normalized RT-DETR outputs [cx,cy,w,h,theta,class_scores...]."""
+
+    def __init__(self, dataloader=None, save_dir=None, args=None, _callbacks: dict | None = None) -> None:
+        super().__init__(dataloader=dataloader, save_dir=save_dir, args=args, _callbacks=_callbacks)
+        self.metrics = RTDETROBBMetrics()
+
+    def __call__(self, trainer=None, model=None):
+        """Synchronize the EMA/core model curriculum before training-time validation."""
+        if trainer is not None:
+            active_model = trainer.ema.ema or trainer.model
+            core = unwrap_model(active_model)
+            if hasattr(core, "set_obb_loss_progress"):
+                core.set_obb_loss_progress(trainer.epoch, trainer.epochs)
+        return super().__call__(trainer=trainer, model=model)
 
     def build_dataset(self, img_path, mode="val", batch=None):
         return RTDETRDataset(

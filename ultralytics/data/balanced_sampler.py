@@ -35,6 +35,14 @@ class PositivePreservedNegativeBatchSampler(Sampler[list[int]]):
         基础随机种子。
     """
 
+    is_sodaa_balanced_empty_sampler = True
+    expected_positive_count = 20_720
+    expected_empty_count = 17_260
+    expected_negative_per_epoch = 6_907
+    expected_negative_ratio = 0.25
+    expected_global_batch_size = 8
+    supported_world_sizes = {1, 4}
+
     def __init__(
         self,
         dataset,
@@ -68,39 +76,55 @@ class PositivePreservedNegativeBatchSampler(Sampler[list[int]]):
         self.seed = int(seed)
         self.epoch = 0
 
+        if self.num_replicas not in self.supported_world_sizes:
+            raise ValueError(
+                f"SODA-A balanced sampler supports world_size 1 or 4, got {self.num_replicas}."
+            )
+        if not 0 <= self.rank < self.num_replicas:
+            raise ValueError(f"rank must be in [0, {self.num_replicas}), got {self.rank}.")
         if self.local_batch_size <= 0:
+            raise ValueError(f"local_batch_size must be positive, got {self.local_batch_size}.")
+        self.global_batch_size = self.local_batch_size * self.num_replicas
+        if self.global_batch_size != self.expected_global_batch_size:
             raise ValueError(
-                f"local_batch_size must be positive, got {local_batch_size}"
+                f"SODA-A balanced sampler requires global batch 8, got {self.global_batch_size} "
+                f"({self.local_batch_size} x {self.num_replicas})."
             )
-
-        if not 0.0 < self.negative_ratio < 1.0:
+        if self.negative_per_epoch != self.expected_negative_per_epoch:
             raise ValueError(
-                f"negative_ratio must be in (0, 1), got {negative_ratio}"
+                f"SODA-A balanced sampler requires negative_per_epoch=6907, got {self.negative_per_epoch}."
             )
-
+        if not math.isclose(self.negative_ratio, self.expected_negative_ratio, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"SODA-A balanced sampler requires negative_ratio=0.25, got {self.negative_ratio}.")
         if not hasattr(dataset, "labels"):
-            raise AttributeError(
-                "Dataset has no 'labels' attribute. "
-                "Expected an Ultralytics detection/OBB dataset."
-            )
+            raise ValueError("SODA-A training dataset must expose a 'labels' list.")
 
         self.positive_indices: list[int] = []
         self.negative_indices: list[int] = []
 
         for index, label in enumerate(dataset.labels):
+            if not isinstance(label, dict):
+                raise ValueError(f"dataset.labels[{index}] must be a dict, got {type(label).__name__}.")
             cls = label.get("cls")
+            try:
+                if cls is None:
+                    num_objects = 0
+                elif isinstance(cls, torch.Tensor):
+                    num_objects = int(cls.numel())
+                else:
+                    num_objects = int(len(cls))
+            except TypeError as error:
+                raise ValueError(f"dataset.labels[{index}]['cls'] has no valid length.") from error
+            target = self.positive_indices if num_objects > 0 else self.negative_indices
+            target.append(index)
 
-            if cls is None:
-                num_objects = 0
-            elif isinstance(cls, torch.Tensor):
-                num_objects = int(cls.numel())
-            else:
-                num_objects = int(len(cls))
-
-            if num_objects > 0:
-                self.positive_indices.append(index)
-            else:
-                self.negative_indices.append(index)
+        actual_positive = len(self.positive_indices)
+        actual_empty = len(self.negative_indices)
+        if (actual_positive, actual_empty) != (self.expected_positive_count, self.expected_empty_count):
+            raise ValueError(
+                "SODA-A train split mismatch: expected positive=20720 and empty=17260, "
+                f"got positive={actual_positive} and empty={actual_empty}."
+            )
 
         if not self.positive_indices:
             raise RuntimeError("No positive training images were found.")
@@ -110,10 +134,6 @@ class PositivePreservedNegativeBatchSampler(Sampler[list[int]]):
                 "negative_per_epoch exceeds available empty images: "
                 f"{self.negative_per_epoch} > {len(self.negative_indices)}"
             )
-
-        self.global_batch_size = (
-            self.local_batch_size * self.num_replicas
-        )
 
         self.negatives_per_global_batch = max(
             1,
@@ -330,6 +350,26 @@ class PositivePreservedNegativeBatchSampler(Sampler[list[int]]):
             python_rng.shuffle(final_batch)
 
             yield final_batch
+
+    def summary(self) -> str:
+        """Return one concise line describing the active SODA-A sampling contract."""
+        padding_duplicates = (
+            self.required_positive_count
+            + self.required_negative_count
+            - len(self.positive_indices)
+            - self.negative_per_epoch
+        )
+        return (
+            "SODA-A balanced sampler: enabled=1, "
+            f"epoch={self.epoch}, positive={len(self.positive_indices)}, "
+            f"empty_pool={len(self.negative_indices)}, empty_unique={self.negative_per_epoch}, "
+            f"world_size={self.num_replicas}, local_batch={self.local_batch_size}, "
+            f"global_batch={self.global_batch_size}, "
+            f"batch_mix={self.positives_per_global_batch}POS+{self.negatives_per_global_batch}EMPTY, "
+            f"batches={self.num_global_batches}, "
+            f"padded_total={self.num_global_batches * self.global_batch_size}, "
+            f"padding_duplicates={padding_duplicates}, seed={self.seed}"
+        )
 
     def __len__(self) -> int:
         """每个 rank 每个 epoch 的 batch 数。"""
