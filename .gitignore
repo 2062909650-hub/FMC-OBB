@@ -98,3 +98,5 @@ Ours/visual/**/*.svg
 *.bak
 *.bak_*
 *.bak.*
+Ours/train/
+Ours/train/
